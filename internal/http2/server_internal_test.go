@@ -7,9 +7,94 @@ package http2
 import (
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"strings"
 	"testing"
+	"testing/synctest"
 )
+
+func TestHandlerWriteResultSurvivesConnectionClose(t *testing.T) {
+	writeErr := errors.New("terminal write failed")
+	for _, headers := range []bool{false, true} {
+		for _, test := range []struct {
+			name     string
+			complete bool
+			result   error
+			want     error
+		}{
+			{"success", true, nil, nil},
+			{"write_error", true, writeErr, writeErr},
+			{"incomplete", false, nil, errClientDisconnected},
+		} {
+			t.Run(fmt.Sprintf("headers=%t/%s", headers, test.name), func(t *testing.T) {
+				for range 32 {
+					synctest.Test(t, func(t *testing.T) {
+						sc := &serverConn{
+							srv:              new(Server),
+							wantWriteFrameCh: make(chan FrameWriteRequest),
+							doneServing:      make(chan struct{}),
+						}
+						sc.srv.errChanPool.New = func() any { return make(chan error, 1) }
+						st := &stream{id: 1, sc: sc}
+						st.cw.Init()
+						done := make(chan error, 1)
+						go func() {
+							if headers {
+								done <- sc.writeHeaders(st, &writeResHeaders{streamID: 1, endStream: true})
+							} else {
+								done <- sc.writeDataFromHandler(st, []byte("ok"), true)
+							}
+						}()
+						synctest.Wait()
+						wr := <-sc.wantWriteFrameCh
+						if test.complete {
+							wr.replyToWriter(test.result)
+						}
+						close(sc.doneServing)
+						if err := <-done; !errors.Is(err, test.want) {
+							t.Fatalf("write result = %v, want %v", err, test.want)
+						}
+					})
+				}
+			})
+		}
+	}
+}
+
+func TestServerCloseJoinsPendingWrite(t *testing.T) {
+	for _, blocked := range []bool{false, true} {
+		t.Run(fmt.Sprint(blocked), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				conn, peer := net.Pipe()
+				defer peer.Close()
+				sc := &serverConn{conn: conn, writingFrameAsync: true, wroteFrameCh: make(chan frameWriteResult, 1)}
+				wr := FrameWriteRequest{done: make(chan error, 1)}
+				go func() {
+					var err error
+					if blocked {
+						_, err = conn.Write([]byte("blocked"))
+					}
+					sc.wroteFrameCh <- frameWriteResult{wr: wr, err: err}
+				}()
+				synctest.Wait()
+				sc.closeConn()
+				var want error
+				if blocked {
+					want = io.ErrClosedPipe
+				}
+				select {
+				case err := <-wr.done:
+					if !errors.Is(err, want) {
+						t.Fatalf("write result = %v, want %v", err, want)
+					}
+				default:
+					t.Fatal("connection closed without reporting its pending write")
+				}
+			})
+		})
+	}
+}
 
 func TestCheckValidHTTP2Request(t *testing.T) {
 	tests := []struct {

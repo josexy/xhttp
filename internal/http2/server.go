@@ -748,6 +748,17 @@ func (sc *serverConn) closeAllStreamsOnConnClose() {
 	}
 }
 
+// closeConn joins the in-flight writer before shutdown wakes handlers. A peer
+// may close immediately after receiving END_STREAM, before the serve loop has
+// processed the successful write. Closing first also unblocks stalled writes.
+func (sc *serverConn) closeConn() {
+	_ = sc.conn.Close()
+	if sc.writingFrameAsync {
+		res := <-sc.wroteFrameCh
+		res.wr.replyToWriter(res.err)
+	}
+}
+
 func (sc *serverConn) stopShutdownTimer() {
 	sc.serveG.check()
 	if t := sc.shutdownTimer; t != nil {
@@ -773,10 +784,10 @@ func (sc *serverConn) notePanic() {
 func (sc *serverConn) serve(conf Config) {
 	sc.serveG.check()
 	defer sc.notePanic()
-	defer sc.conn.Close()
 	defer sc.closeAllStreamsOnConnClose()
 	defer sc.stopShutdownTimer()
 	defer close(sc.doneServing) // unblocks handlers trying to send
+	defer sc.closeConn()
 
 	if VerboseLogs {
 		sc.vlogf("http2: server connection from %v on %p", sc.conn.RemoteAddr(), sc.hs)
@@ -1032,7 +1043,14 @@ func (sc *serverConn) writeDataFromHandler(stream *stream, data []byte, endStrea
 	case err = <-ch:
 		frameWriteDone = true
 	case <-sc.doneServing:
-		return errClientDisconnected
+		// Shutdown may follow an already completed write. Its result is
+		// authoritative even when both notifications are ready.
+		select {
+		case err = <-ch:
+			frameWriteDone = true
+		default:
+			return errClientDisconnected
+		}
 	case <-stream.cw:
 		// If both ch and stream.cw were ready (as might
 		// happen on the final Write after an http.Handler
@@ -2406,7 +2424,13 @@ func (sc *serverConn) writeHeaders(st *stream, headerData *writeResHeaders) erro
 			sc.srv.putErrChan(errc)
 			return err
 		case <-sc.doneServing:
-			return errClientDisconnected
+			select {
+			case err := <-errc:
+				sc.srv.putErrChan(errc)
+				return err
+			default:
+				return errClientDisconnected
+			}
 		case <-st.cw:
 			select {
 			case err := <-errc:
@@ -2880,7 +2904,7 @@ func (w *responseWriter) FlushError() error {
 		// ourselves to force the HTTP response header and/or
 		// final DATA frame (with END_STREAM) to be sent.
 		_, err = chunkWriter{rws}.Write(nil)
-		if err == nil {
+		if err == nil && !rws.streamEnded {
 			select {
 			case <-rws.stream.cw:
 				err = rws.stream.closeErr

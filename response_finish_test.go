@@ -93,6 +93,62 @@ func TestFinishResponseReportsCanceledStream(t *testing.T) {
 		t.Fatal("finish hung after cancellation")
 	}
 }
+
+func TestFinishResponseSurvivesClientClose(t *testing.T) {
+	for _, mode := range []string{"data", "bodyless", "trailers"} {
+		t.Run(mode, func(t *testing.T) {
+			finished := make(chan error, 1)
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if mode == "bodyless" {
+					w.WriteHeader(http.StatusNoContent)
+				} else {
+					if mode == "trailers" {
+						w.Header().Set("Trailer", "X-End")
+						w.Header().Set("X-End", "complete")
+					}
+					if _, err := io.WriteString(w, "payload"); err != nil {
+						finished <- err
+						return
+					}
+				}
+				finished <- http.FinishResponse(w)
+			}))
+			server.EnableHTTP2 = true
+			server.StartTLS()
+			defer server.Close()
+			client := server.Client()
+			client.Timeout = 5 * time.Second
+			for range 32 {
+				resp, err := client.Get(server.URL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				client.CloseIdleConnections()
+				want := "payload"
+				if mode == "bodyless" {
+					want = ""
+				}
+				if err != nil || string(data) != want || resp.ProtoMajor != 2 {
+					t.Fatalf("response = %s %q, error = %v", resp.Proto, data, err)
+				}
+				if mode == "trailers" && resp.Trailer.Get("X-End") != "complete" {
+					t.Fatal("missing terminal trailer")
+				}
+				select {
+				case err := <-finished:
+					if err != nil {
+						t.Fatalf("completed response reported failure: %v", err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("response completion did not return")
+				}
+			}
+		})
+	}
+}
+
 func TestFinishResponseHTTP1Unsupported(t *testing.T) {
 	if err := http.FinishResponse(httptest.NewRecorder()); !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatal(err)
