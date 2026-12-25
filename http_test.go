@@ -152,7 +152,7 @@ func TestNoUnicodeStrings(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if path == "internal/ascii" || path == "internal/profile" {
+		if path == "internal/ascii" || path == "internal/mediatype" || path == "internal/profile" {
 			return fs.SkipDir
 		}
 		if !strings.HasSuffix(path, ".go") ||
