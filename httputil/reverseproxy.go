@@ -14,9 +14,9 @@ import (
 	"github.com/josexy/xhttp/httptrace"
 	"github.com/josexy/xhttp/internal/ascii"
 	"github.com/josexy/xhttp/internal/godebug"
+	"github.com/josexy/xhttp/internal/mediatype"
 	"io"
 	"log"
-	"mime"
 	"net"
 	"net/textproto"
 	"net/url"
@@ -683,7 +683,7 @@ func (p *ReverseProxy) flushInterval(res *http.Response) time.Duration {
 
 	// For Server-Sent Events responses, flush immediately.
 	// The MIME type is defined in https://www.w3.org/TR/eventsource/#text-event-stream
-	if baseCT, _, _ := mime.ParseMediaType(resCT); baseCT == "text/event-stream" {
+	if baseCT, _, _ := mediatype.Parse(resCT); baseCT == "text/event-stream" {
 		return -1 // negative means immediately
 	}
 
